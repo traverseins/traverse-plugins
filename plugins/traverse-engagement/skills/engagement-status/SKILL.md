@@ -1,5 +1,5 @@
 ---
-description: Read a submitted Traverse engagement back — its status, the carrier submissions, quotes, and open tasks. Use when a broker asks what is happening with an engagement or placement, whether the carriers or markets have responded, whether any quotes have come in, what is outstanding or waiting on them, or runs /traverse-engagement:status. Also use to check on an engagement just submitted, or to look one up by engagementId, engagementRequestId, or integrationReferenceId.
+description: Read a submitted Traverse engagement back — its status, the carrier submissions, quotes, and open tasks. Use when a broker asks what is happening with an engagement or placement, whether the carriers or markets have responded, whether any quotes have come in, what is outstanding or waiting on them, or runs /traverse-engagement:status. Also use to check on an engagement just submitted, to look one up by engagementId, an older engagementRequestId, or the broker's own reference or AMS account id (a metadata search), or to name or change an engagement's broker (assign_broker).
 # Entry point is /traverse-engagement:status; this skill is model-invoked only.
 user-invocable: false
 ---
@@ -16,88 +16,113 @@ Requires an authenticated session — call `authenticate` first (see
 
 ## 1. Identify the engagement
 
-Pass **exactly one** of these to `get_engagement` or `get_engagement_tasks` —
-both take the same pair. Both keys, or neither, is a `validation_failed` error.
+Read an engagement by its **`engagementId`**: the real engagement id — the `id`
+that `submit_engagement` returned, or the `id` of a `get_engagements` row or of
+a previous read. An `engagementRequestId` that a submit
+made with a plugin version before 1.17.0 returned resolves to the same
+engagement. `get_engagement` and `get_engagement_tasks` still accept an
+`integrationReferenceId` in its place, but Traverse is retiring that argument:
+don't use it. To start from the broker's own reference, search for it instead
+(below).
 
-- **`engagementId`** — accepts either the `engagementRequestId` that
-  `submit_engagement` returned, or a real engagement id (from `get_engagements`,
-  or the `engagement_id` on a previous read). Both resolve to the same
-  engagement. Normally only the request id has been stored, because
-  `submit_engagement` does not return an engagement id at all.
-- **`integrationReferenceId`** — the broker's or an integrating party's own
-  identifier, when one was supplied at creation. Use it only as a value someone
-  gives you or that you read back from a stored record; **never construct one to
-  search with.** A guessed reference either misses or, worse, hits somebody
-  else's engagement.
-
-In a Cowork project, read these out of the project's `engagement.json` rather
-than asking the broker for them — expect `engagementRequestId` to be the one
-that is populated.
+In a Cowork project, read the id out of the project's `engagement.json` rather
+than asking the broker for it: `engagementId`, or `engagementRequestId` in a
+manifest written before plugin 1.17.0.
 
 If you have no id, list first: `get_engagements` returns
-`{ engagements: [...] }`, each row `{ engagementId, agencyName, insuredName }`,
-plus `integrationReferenceId` when the engagement has one. It is automatically
-scoped to the agencies the broker is a contact of. Present the candidates and
-let the broker pick.
+`{ engagements: [...] }`, newest first, each row the same engagement object
+`get_engagement` returns (§3) except that `submission_summary` is `null` and
+`documents` is empty. It is automatically scoped to the agencies the broker is
+a contact of, and holds at most the newest 200 per agency. Present the
+candidates by `insured_org.name` and let the broker pick, then read the chosen
+one by its `id`.
 
-> **A row's `engagementId` can be `null`** — that engagement has not been
-> assigned an id yet, so it cannot be read by id. Do not pass the null on to
-> `get_engagement`. Such a row is still worth showing (the insured name may be
-> the one the broker wants), but say it is still being created and re-list
-> shortly rather than trying to open it.
+**Finding an engagement by the broker's own identifiers.** `get_engagements`
+takes a `metadata` filter, `{ key: value }`, and returns every engagement whose
+`metadata` matches each entry exactly: `{ "integration_reference_id": "<value>" }`
+for the broker's own reference, `{ "ams_account_id": "<id>" }` for the client's
+AMS account id. On a `TRAVERSE_SERVICE` key, pass `agencyOrgId` with it. A
+metadata value isn't unique, so present the matches and let the broker pick,
+then read the chosen one by its `id`. Search only with a value the
+broker gives you or a stored record holds — **never construct one to search
+with.** A guessed value either misses or, worse, hits somebody else's
+engagement. A just-submitted engagement can take a moment to show up in a
+metadata search.
 
-> An `integrationReferenceId` that matches more than one engagement returns
-> `validation_failed` rather than picking one — the value is caller-supplied, so
-> nothing guarantees it is unique. Fall back to `get_engagements` with that same
-> reference as a filter and let the broker choose.
+> **A reference given with a plugin version before 1.17.0** was sent as
+> `integrationReferenceId`, outside `metadata`, so a metadata search won't find
+> it. List with `get_engagements` and look for a row whose
+> `integration_reference_id` equals it, while Traverse still returns that field,
+> or go by the insured's name. Never pass it to `get_engagements` as an
+> `integrationReferenceId` filter: once Traverse retires the argument, the
+> filter is ignored and the list comes back unfiltered, as if every row matched.
 
-## 2. The window right after submit
+## 2. Right after submit
 
-**A just-submitted engagement is not readable yet.** The submission is processed
-asynchronously, so the first reads fail by design, with **either** of two codes:
+`submit_engagement` creates the engagement before it answers, so the `id` it
+returns can be read straight away. Traverse then reads the documents, matches
+the coverages to lines of business and creates the submissions, and
+`get_engagement` reports how far it has got in `processing_status`:
 
-- `engagement_not_found` — nothing has been created for the request yet.
+- `in_progress` — still working. `submission_summary` stays `null` until the
+  submissions exist, so say Traverse is still processing, not that no market
+  was found.
+- `complete` — finished. An engagement no market matched also ends here, just
+  with no submissions.
+- `failed` — something Traverse started could not finish. Report it, with the
+  engagement id.
+
+A read in the first seconds can also fail with **either** of two codes:
+
+- `engagement_not_found` — the engagement isn't readable yet.
 - `engagement_not_ready` — the engagement exists but has no agency resolved yet,
   so access cannot be checked. This one says nothing about your credentials:
   **do not re-authenticate and do not report an auth problem.**
 
 Treat both identically. Retry with backoff — roughly 5s, then 15s, then 30s —
 before telling the broker anything is wrong. Say what is happening ("still
-processing") rather than reporting a failure.
-
-If it is still missing well past that, stop polling and report it as a real
-failure. `submit_engagement` returning `received` only guarantees the request was
-accepted for processing, not that an engagement was created, so a permanent
-not-found is a Traverse-side problem rather than a wrong id. Give the broker the
-`engagementRequestId` to escalate with — it is the only handle support can
-correlate on.
+processing") rather than reporting a failure. If it still fails well past that,
+stop and report it as a Traverse-side problem, giving the engagement id.
 
 ## 3. Read the engagement
 
-`get_engagement { engagementId }` returns the email-builder payload —
-`engagement_id`, `session_id`, `email`, a namespace-keyed `data` object,
-`documents`, and `integration_reference_id` when one was supplied — plus a
-compact `submissions` list, one entry per submission as
-`{ submissionId, marketName, linesOfBusiness, status }`.
+`get_engagement { engagementId }` returns the engagement:
+`{ id, processing_status, updated_at, agency_org, insured_org, coverages,
+documents, metadata, integration_reference_id, broker, submission_summary }`.
+`agency_org` and `insured_org` are organizations, `{ id, name, domain_name,
+business_registration_number, business_registration_number_source }`, and
+`metadata` holds the broker's own identifiers as sent at submit.
 
-That compact list is the right default. Summarize it for the broker: which
-markets, which lines, and where each stands.
+`submission_summary` is the right default: `{ count, status, items }`, where
+`status` is the furthest-along status among the open submissions and each item
+is `{ id, market_org, status, status_changed_at, quote_count,
+latest_quote_status }`, oldest first. Summarize it for the broker: which
+markets, where each stands, and how many quotes have come in. An item's `id` is
+the `submissionId` for §5.
+
+Submission statuses run `preparing` → `sent` → `under_review` → `quoted` →
+`completed`, and any can end `declined` or `closed`. Quote statuses
+(`latest_quote_status`) are `received`, `indicated`, `negotiating`, `quoted`,
+`bind_requested`, `bound`, `closed` and `expired`. Report them as given.
 
 ### Optional joins
 
-`include` selects richer joins. Supported tokens — anything else is
-`validation_failed`:
+`include` adds a `submissions` list to the engagement, each submission in full,
+oldest first. Supported tokens — anything else is `validation_failed`:
 
-| Token | Returns |
+| Token | Adds |
 | --- | --- |
-| `submissions` | The **full** submission records, each with `created_at` / `updated_at`, *instead of* the compact list |
-| `tasks` | The engagement's tasks inline |
-| `submission_quote_summary` | A per-submission quote rollup |
-| `submission_quotes` | Every quote in full — **unbounded**, see below |
+| `submissions` | Each submission in full: `id`, `status`, `status_changed_at`, `market_org`, `underwriter_contact`, `coverages`, the requested dates, `included_documents` / `pending_documents` / `response_documents`, any declination or closure reason, and `created_at` / `updated_at` |
+| `submission_quote_summary` | The same, plus `quote_count` and `latest_quote_status` on each |
+| `submission_quotes` | The same, plus `quotes`, every quote in full — **unbounded**, see below |
+
+`tasks` and `submission_ddi_content` are no longer joins and are refused: read
+tasks with `get_engagement_tasks` (§4), and one submission's extracted values
+with `get_submission` (§5).
 
 ## 4. Tasks
 
-`get_engagement_tasks { engagementId | integrationReferenceId, status? }`
+`get_engagement_tasks { engagementId, status? }`
 returns `{ engagementId, tasks }`, each task as
 `{ taskId, title, details, status, assignedTo: {name, email}, createdAt,
 updatedAt, origin, sourceType, sourceId }`.
@@ -113,15 +138,15 @@ updatedAt, origin, sourceType, sourceId }`.
 - `sourceType` / `sourceId` name the domain object the task came from — e.g.
   `QUOTE` plus the quote id for subjectivity tasks.
 
-> **The `engagementId` it returns is the *resolved* one.** Pass an
+> **The `engagementId` it returns is the *resolved* one.** Pass an older
 > `engagementRequestId` and you get the **real** engagement id back — they will
-> not match, and that is not an error. This is the cheapest way to learn the real
-> id after a submit, so in a Cowork project write it into `engagement.json`'s
-> `engagementId` the first time a read returns it.
+> not match, and that is not an error. In a Cowork project whose
+> `engagement.json` holds only an `engagementRequestId`, write the real id into
+> its `engagementId` the first time a read returns it.
 
-Identify the engagement exactly as for `get_engagement`: **exactly one** of
-`engagementId` or `integrationReferenceId` (§1). So an integration reference can
-go straight here — no need to resolve it to an engagement id first.
+Identify the engagement by its `engagementId`, exactly as for `get_engagement`
+(§1). To start from the broker's own reference, find the engagement with a
+metadata search first.
 
 Open tasks are usually what the broker actually wants: what is waiting on them.
 
@@ -141,15 +166,20 @@ Open tasks are usually what the broker actually wants: what is waiting on them.
   context. A submission with nothing extracted yet returns an empty `quotes`
   array.
 
-`submissionId` is the composite `<engagementId>:<sqid>` exactly as it appears in
-the submissions list — do not construct it by hand.
+`submissionId` is the composite `<engagementId>:<sqid>`, exactly as it appears
+as `id` in `submission_summary.items` or `submissions` — do not construct it by
+hand. `get_submission` keeps its own record and vocabulary: its
+`quote_summary.latest_status` is uppercase (`QUOTED`) where the engagement's
+summary says `quoted`.
 
 ## 6. Checking back over time
 
 To detect what moved since a previous read:
 
 1. `get_engagement` with `include: ["submissions"]` and compare each
-   submission's `updated_at` against the last read.
+   submission's `updated_at` against the last read. For a quick check,
+   `submission_summary` alone shows each submission's `status`,
+   `status_changed_at` and `quote_count`.
 2. `get_engagement_tasks` and compare each task's `updatedAt` against the last
    read — a task is new if its `taskId` was absent before, and changed if
    `updatedAt` differs, **including a null that has become a timestamp**. That
@@ -163,19 +193,50 @@ are server-set, and nothing guarantees a read happens on any schedule.
 **Never poll with `include: ["submission_quotes"]`.** It is unbounded and there
 is no pagination, so the payload grows with every quote on the engagement.
 
-Engagements themselves carry **no** `updated_at` — only submissions and tasks do.
-There is nothing on the engagement to diff, which is why change detection goes
-through those two.
+The engagement payload's own `updated_at` is when the engagement last saw
+broker-visible activity (a submission or task created or updated, or a
+lifecycle change). It says *that* something moved, not what, so the diff still
+goes through submissions and tasks. A null there means unknown, not "never
+updated".
+
+## 7. Naming or changing the broker
+
+`assign_broker { engagementId, broker: { name, email }, onlyIfIntegrationOwned? }`
+names the person who owns the engagement. Use it when a submit came back with
+`broker.status: "integration"` (no broker was named, so nothing goes to a broker
+or a market yet), or when the broker asks to hand the engagement to someone
+else.
+
+It is a write with consequences, so confirm it in one line first, with the name
+and email: *"Make Jane Doe (jane.doe@agency.com) the broker on Acme's
+engagement? Traverse adds that person to your agency if they aren't on it. Say
+yes."* The person follows the rules in `traverse-auth`: a real person at the
+agency, with their own work address, typed by the broker. Traverse adds them to
+the agency as an active user if they aren't one (no invitation is sent), and
+naming a person on an engagement no person owned releases it: its plan goes to
+them and market work proceeds.
+
+- Pass `onlyIfIntegrationOwned: true` when the point is to fill an empty broker
+  slot. If someone has already been assigned, the call fails with
+  `broker_changed` and changes nothing; read the engagement and ask the broker
+  before replacing that person.
+- `engagementId` is the real engagement id. For an older `engagementRequestId`,
+  read the engagement first and use the `id` it returns.
+- It returns the engagement with `broker.status: "assigned"`. A
+  `broker_not_assignable` means that person can't act for the agency (see the
+  `engagement` skill's Errors table).
 
 ## Field casing differs by tool
 
 This will bite otherwise:
 
-- `get_engagement` returns the **snake_case** email-builder projection —
-  `engagement_id`, `session_id`, `integration_reference_id`, `documents`, and
-  `created_at` / `updated_at` on included submissions.
-- `get_engagements` rows and `get_engagement_tasks` are **camelCase** —
-  `engagementId`, `integrationReferenceId`, `createdAt`, `updatedAt`.
+- `get_engagement` and `get_engagements` return Traverse's partner shapes, in
+  **snake_case** — `id`, `insured_org`, `processing_status`, `updated_at`, and
+  on submissions `market_org`, `status_changed_at`, `created_at` / `updated_at`.
+- `get_engagement_tasks` is **camelCase** — `engagementId`, `taskId`,
+  `createdAt`, `updatedAt`.
+- `get_submission` and `get_submission_quotes` return their own records, with
+  uppercase quote statuses and `market_name` as a plain string.
 
 Read the shape the tool actually returned; do not normalize one into the other
 and then read the wrong key back.
@@ -185,16 +246,17 @@ and then read the wrong key back.
 Failures use the standard envelope — see the **Errors** table in the
 `engagement` skill. The ones that matter most here:
 
-- `engagement_not_found` — expected right after submit (§2); otherwise the id is
-  wrong.
-- `engagement_not_ready` — **also expected right after submit** (§2). The
+- `engagement_not_found` — possible for a few seconds right after submit (§2);
+  otherwise the id is wrong.
+- `engagement_not_ready` — **also possible right after submit** (§2). The
   engagement has no agency resolved yet, so access cannot be checked. It is
   about the engagement, not the broker's credentials — back off and retry, do
   not re-authenticate, and do not tell the broker their access is wrong.
 - `submission_not_found` — the `submissionId` is wrong. Copy it verbatim from
   the submissions list (§5); a hand-built one will not resolve.
-- `not_authorized` — the broker is not a contact of that engagement's agency.
-  Do not retry; say so.
+- `not_authorized` — the engagement belongs to an agency this key can't read,
+  or the key lacks Traverse's engagements grant (see `traverse-auth`). Do not
+  retry; say so.
 - `rate_limited` — reads are rate limited. Back off; this is the usual
   consequence of polling too eagerly.
 

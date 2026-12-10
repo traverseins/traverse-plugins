@@ -21378,7 +21378,7 @@ async function putBytes(opts) {
 
 // src/upload.ts
 var MIN_PART_SIZE_BYTES = 5 * 1024 * 1024;
-var REMINT_HINT = "The presigned target has expired or is unauthorized. Re-run get_upload_target (it issues a new documentId and fresh URLs), then re-upload; use the new documentId everywhere afterward.";
+var REMINT_HINT = "The presigned target has expired or is unauthorized. Re-run get_upload_target (it issues a new document_id and fresh URLs), then re-upload; use the new document_id everywhere afterward.";
 function computePartBoundaries(size, partCount) {
   if (!Number.isInteger(size) || size <= 0) throw new Error("size must be a positive integer");
   if (!Number.isInteger(partCount) || partCount < 1) throw new Error("partCount must be a positive integer");
@@ -21399,13 +21399,37 @@ function fail(err) {
   }
   return { ok: false, error: redactMessage(err instanceof Error ? err.message : String(err)) };
 }
+function normalizeParts(parts) {
+  const out = [];
+  for (const p of parts) {
+    if (p.partNumber !== void 0 && p.part_number !== void 0 && p.partNumber !== p.part_number) {
+      return `a part gives two different numbers (partNumber ${p.partNumber}, part_number ${p.part_number})`;
+    }
+    const n = p.part_number ?? p.partNumber;
+    if (n === void 0 || !Number.isInteger(n) || n < 1) {
+      return "every part needs a positive integer part_number and a url";
+    }
+    out.push({ partNumber: n, url: p.url });
+  }
+  return out.sort((a, b) => a.partNumber - b.partNumber);
+}
 async function uploadFile(input) {
-  const hasSingle = !!input.uploadUrl;
+  if (input.uploadUrl && input.upload_url && input.uploadUrl !== input.upload_url) {
+    return { ok: false, error: "uploadUrl and upload_url differ; pass the single upload URL once" };
+  }
+  const singleUrl = input.uploadUrl || input.upload_url;
+  const hasSingle = !!singleUrl;
   const hasParts = Array.isArray(input.parts) && input.parts.length > 0;
   if (hasSingle === hasParts) {
     return { ok: false, error: "provide exactly one of: uploadUrl (single) or parts (multipart)" };
   }
-  const targets = hasSingle ? [input.uploadUrl] : input.parts.map((p) => p.url);
+  let partUrls = [];
+  if (hasParts) {
+    const normalized = normalizeParts(input.parts);
+    if (typeof normalized === "string") return { ok: false, error: normalized };
+    partUrls = normalized;
+  }
+  const targets = hasSingle ? [singleUrl] : partUrls.map((p) => p.url);
   for (const raw of targets) {
     let u;
     try {
@@ -21434,7 +21458,7 @@ async function uploadFile(input) {
   if (hasSingle) {
     try {
       const res = await putBytes({
-        url: input.uploadUrl,
+        url: singleUrl,
         filePath: input.path,
         start: 0,
         end: actualSize,
@@ -21451,7 +21475,6 @@ async function uploadFile(input) {
       return fail(err);
     }
   }
-  const partUrls = [...input.parts].sort((a, b) => a.partNumber - b.partNumber);
   const boundaries = computePartBoundaries(actualSize, partUrls.length);
   const partSizeBytes = boundaries.length > 1 ? boundaries[0].end - boundaries[0].start : actualSize;
   const outParts = [];
@@ -21494,7 +21517,7 @@ function isPatchedNode(version2) {
 }
 
 // src/index.ts
-var VERSION = "1.3.0";
+var VERSION = "1.4.0";
 var STAGING_TTL_MS = 24 * 60 * 60 * 1e3;
 function log(msg) {
   process.stderr.write(`[traverse-engagement-files] ${msg}
@@ -21525,12 +21548,19 @@ server.tool(
 );
 server.tool(
   "upload_file",
-  "Stream a staged file's bytes to the presigned target from get_upload_target. Provide EXACTLY ONE of: uploadUrl (uploadKind 'single') or parts [{partNumber, url}] (uploadKind 'multipart'). contentType must equal what you passed to get_upload_target. Single returns {ok:true, mode:'single', etag, sizeBytes}; multipart returns {ok:true, mode:'multipart', sizeBytes, partSizeBytes, parts:[{partNumber, etag}]} \u2014 pass those parts verbatim (ETags keep their quotes) to upload_complete. On failure returns {ok:false, error, hint?}; a 403/expiry sets a hint to re-run get_upload_target for a fresh documentId and URLs. Only https URLs on Traverse's document storage (its S3 buckets, presigned with Traverse's AWS account as the expected bucket owner) are accepted; any other target is refused before a byte is sent. Presigned URLs and ETags are handled locally and never printed. URLs expire ~30 minutes after minting \u2014 upload promptly.",
+  "Stream a staged file's bytes to the presigned target from get_upload_target. Provide EXACTLY ONE of: uploadUrl \u2014 the target's upload_url, for type 'single' (upload_url is accepted under its own name too) \u2014 or parts \u2014 the target's [{part_number, url}] array, for type 'multipart', passed as returned (partNumber is accepted for part_number). contentType must equal what you passed to get_upload_target. Single returns {ok:true, mode:'single', etag, sizeBytes}; multipart returns {ok:true, mode:'multipart', sizeBytes, partSizeBytes, parts:[{partNumber, etag}]} \u2014 pass those parts verbatim (ETags keep their quotes) to upload_complete. On failure returns {ok:false, error, hint?}; a 403/expiry sets a hint to re-run get_upload_target for a fresh document_id and URLs. Only https URLs on Traverse's document storage (its S3 buckets, presigned with Traverse's AWS account as the expected bucket owner) are accepted; any other target is refused before a byte is sent. Presigned URLs and ETags are handled locally and never printed. URLs expire ~30 minutes after minting \u2014 upload promptly.",
   {
     path: external_exports.string(),
     contentType: external_exports.string(),
     uploadUrl: external_exports.string().optional(),
-    parts: external_exports.array(external_exports.object({ partNumber: external_exports.number().int().positive(), url: external_exports.string() })).optional(),
+    upload_url: external_exports.string().optional(),
+    parts: external_exports.array(
+      external_exports.object({
+        part_number: external_exports.number().int().positive().optional(),
+        partNumber: external_exports.number().int().positive().optional(),
+        url: external_exports.string()
+      })
+    ).optional(),
     sizeBytes: external_exports.number().int().positive().optional()
   },
   async (args) => {

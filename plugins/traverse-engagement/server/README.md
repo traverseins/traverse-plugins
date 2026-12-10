@@ -31,7 +31,9 @@ server just stages a source and streams its bytes to the presigned S3 target.
   `appendTo` must resolve, through any symlink, to a file inside the staging
   root.
 - **`upload_file`** — stream a staged file to the presigned target. Exactly one
-  of `uploadUrl` (single) or `parts:[{partNumber,url}]` (multipart). Returns the
+  of `uploadUrl` (single; `get_upload_target`'s `upload_url`, also accepted
+  under that name) or `parts:[{part_number,url}]` (multipart, as
+  `get_upload_target` returns it; `partNumber` is accepted too). Returns the
   ETag(s) to hand to `upload_complete`. Targets must be https URLs on Traverse's
   S3 document buckets (`src/upload-hosts.ts`), presigned with
   `x-amz-expected-bucket-owner` naming Traverse's staging or production AWS

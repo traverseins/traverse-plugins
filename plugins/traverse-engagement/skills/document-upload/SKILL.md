@@ -52,44 +52,44 @@ got:
 
 - **Before any upload has started.** The file goes back on the list (step 3 above).
 - **Uploaded, not yet submitted** (the submit gate in `create-engagement`). Run the
-  per-document flow below for the file, add its `documentId` to the ones being
+  per-document flow below for the file, add its `document_id` to the ones being
   submitted, and show the submit summary again, with the new count, for a fresh
   "yes".
-- **Already submitted.** No tool attaches a document to an existing engagement.
-  A new request for the same agency and insured may be folded into a recent
-  engagement instead of creating another, so a late file goes in as a follow-up
-  request. The same route serves any file a broker wants to add to a submitted
-  engagement, in any flow.
+- **Already submitted.** Traverse keeps one engagement per agency and insured:
+  calling `submit_engagement` again for the same insured returns the engagement it
+  already made, adds any new `documentIds` to it, and processes it again. That is
+  how a late file goes in, and the same route serves any file a broker wants to
+  add to a submitted engagement, in any flow.
   1. **Confirm it in one line**, such as *"Add financials.xlsx to Acme's
-     engagement? This uploads it and sends Traverse a follow-up request. Say yes."*
-     Wait for the yes.
+     engagement? This uploads it to Traverse and adds it to the engagement, which
+     Traverse then processes again. Say yes."* Wait for the yes.
   2. **Upload the file** with the per-document flow below.
-  3. **Call `submit_engagement` again.** Send the first request unchanged
-     (`broker`, with `agencyOrgId` on a service key, `client`, `coverages`,
-     `respondBy`, `targetEffective`, the insured identifier and `brokerNotes`), so
-     Traverse reads it as the same agency and insured, with three differences:
-     `documentIds` holds **only the files being added**; `idempotencyKey` is
-     **new**, the first submit's key followed by `-add-` and the first new
-     `documentId`; and `integrationReferenceId` is **left out**. The first key
-     would be read as a retry of the first request, and the file would be attached
-     to nothing. A second engagement sharing the first one's
-     `integrationReferenceId` would make lookups ambiguous. The first request's
-     values are in `engagement.json` or in the session. If they are no longer in
-     front of you, ask the broker and don't rebuild them.
-  4. **Check where it landed.** Read the engagement back with `get_engagement` on
-     the **first** submit's `engagementRequestId` and look for the file in its
-     `documents`. The follow-up is processed asynchronously, so if the file isn't
-     listed yet, back off and retry a few times (`engagement_not_found` and
-     `engagement_not_ready` just after a submit are normal). Listed: say it is on
-     the engagement. Still missing: say the follow-up was submitted, give its
-     `engagementRequestId`, and say it isn't confirmed on the engagement, since
-     Traverse may have filed it separately, for example when the first request is
-     no longer recent. Don't submit again.
+  3. **Call `submit_engagement` again.** Send the first request's `broker` (with
+     `agencyOrgId` on a service key), `client`, `coverages`, insured identifier,
+     `brokerNotes` and `metadata` unchanged, with `documentIds` holding **only the
+     files being added**. Leave out `respondBy` and `targetEffective`. Traverse
+     finds the engagement by agency and insured, so the insured identifier
+     (`insuredWebsite`, or the registration number pair) must be exactly the one
+     first sent: a different one opens a second engagement. Everything else
+     resent here changes nothing, because Traverse fills only what the engagement
+     lacks; the dates are left out because a date now in the past is refused. The first request's values are in `engagement.json` or in the
+     session. If they are no longer in front of you, ask the broker and don't
+     rebuild them. An `engagement.json` written before plugin 1.17.0 on an agency
+     key may hold the key's own `@keys.traverse.com` identity as the broker,
+     which Traverse now refuses: ask the broker for their name and work email
+     instead.
+  4. **Check where it landed.** Compare the returned `id` with the engagement's id
+     (`engagementId` in `engagement.json`, or the first submit's `id`). An
+     `engagement.json` written before plugin 1.17.0 holds an `engagementRequestId`
+     instead: read it with `get_engagement` and compare the `id` that comes
+     back. Same id: say the file is on the engagement and Traverse is
+     processing it again. A different id: say Traverse filed the file under a new
+     engagement, give both ids, and don't submit again.
 
 ## Per-document flow
 
-Do these in order for each file, and collect every `documentId` so the
-engagement skill can pass them to `submit_engagement`.
+Do these in order for each file, and collect every `document_id` so the
+engagement skill can pass them to `submit_engagement` as `documentIds`.
 
 ### 1. Stage the source → know its size first
 
@@ -129,20 +129,21 @@ download link has to be saved to disk first and staged by `path`.
 ### 2. Get an upload target
 
 Call `get_upload_target` with the `filename`, the MIME `contentType`, and
-**always** `sizeBytes` (from step 1). It returns an opaque `documentId` plus one
+**always** `sizeBytes` (from step 1). It returns an opaque `document_id` plus one
 of:
 
-- **Single** — `uploadKind: "single"`, a short-lived `uploadUrl`, and `expiresAt`.
-- **Multipart** — `uploadKind: "multipart"`, `parts: [{ partNumber, url }]`,
-  `partCount`, `minPartSizeBytes`, `suggestedPartSizeBytes`, and `expiresAt`.
+- **Single** — `type: "single"`, a short-lived `upload_url`, and `expires_at`.
+- **Multipart** — `type: "multipart"`, `parts: [{ part_number, url }]`,
+  `part_count`, `min_part_size_bytes`, `suggested_part_size_bytes`, and
+  `expires_at`.
 
 ### 3. Upload the bytes with `upload_file`
 
 Call the local **`upload_file`** tool with the staged `path`, the same
 `contentType` you passed to `get_upload_target`, and the target from step 2:
 
-- **Single** — pass `uploadUrl`. Returns `{ ok: true, mode: "single", etag, sizeBytes }`.
-- **Multipart** — pass `parts` (the `[{ partNumber, url }]` array verbatim).
+- **Single** — pass the `upload_url` as `uploadUrl`. Returns `{ ok: true, mode: "single", etag, sizeBytes }`.
+- **Multipart** — pass `parts` (the `[{ part_number, url }]` array verbatim).
   Returns `{ ok: true, mode: "multipart", sizeBytes, partSizeBytes, parts: [{ partNumber, etag }] }`.
 
 `upload_file` streams from disk (it never buffers the whole file), splits
@@ -151,12 +152,14 @@ presigned URLs.
 
 ### 4. Signal completion
 
-- **Single** — `upload_complete { documentId }`.
-- **Multipart** — `upload_complete { documentId, parts }`, passing the
-  `[{ partNumber, etag }]` array from `upload_file` **verbatim** (ETags keep their
-  quotes). Completion is idempotent.
+- **Single** — `upload_complete { documentId: "<document_id>" }`.
+- **Multipart** — `upload_complete { documentId: "<document_id>", parts }`,
+  passing the `[{ partNumber, etag }]` array from `upload_file` **verbatim** (ETags
+  keep their quotes).
 
-Collect the `documentId` for `submit_engagement`.
+It returns `{ document_id, status: "ready" }`. Completion is idempotent: calling
+it again for the same document returns `ready` again. Collect the `document_id`
+for `submit_engagement`.
 
 ## Failure handling
 
@@ -171,31 +174,29 @@ Remote `error_code`s on this path:
 
 | `error_code` | What to do |
 | --- | --- |
-| `upload_target_expired` | Presigned URLs expire ~30 minutes after minting. Re-run `get_upload_target` for that file — it issues a **new `documentId`** and fresh URLs — then re-upload and use the new `documentId` everywhere afterward. |
+| `upload_target_expired` | Presigned URLs expire ~30 minutes after minting. Re-run `get_upload_target` for that file — it issues a **new `document_id`** and fresh URLs — then re-upload and use the new `document_id` everywhere afterward. |
 | `document_not_ready` | The bytes never landed, or `upload_complete` has not succeeded. Re-upload before referencing the document. |
-| `document_not_found`, `document_not_owned` | The `documentId` is stale or was minted in another session. Re-mint with `get_upload_target` and re-upload. |
+| `document_not_found`, `document_not_owned` | The `document_id` is stale, expired before `upload_complete`, or was minted in another session or by another agency. Re-mint with `get_upload_target` and re-upload. |
 | `size_rejected`, `content_type_rejected` | The file itself is refused. Do not retry — tell the broker which file and why. |
-| `validation_failed` | The message names the offending argument (e.g. a malformed `parts` entry). Fix and retry. |
+| `validation_failed` | The message names the offending argument (e.g. a malformed `parts` entry, or an ETag that doesn't match the part's PUT). Fix and retry. |
 | `rate_limited` | Back off, then retry. |
-| `downstream_failure` | Transient — retry once, then report it. **Except from `get_upload_target`**, which already retried a documents-service 5xx up to 3 times with backoff before answering. That one is an exhausted call, not a blip: report it rather than immediately re-calling. |
+| `downstream_failure` | Transient — retry once, then report it. |
 | `unauthenticated` | Re-run `authenticate`; if it persists, follow `traverse-auth`. |
 
 - **Per-file retry policy.** If a file fails to upload, re-request its target and
   retry once. If it still fails, ask the broker whether to proceed **without**
   that file rather than silently dropping or blocking it.
-- **`get_upload_target` self-heals a server-side blip.** It retries a
-  documents-service 5xx internally (3 attempts, exponential backoff) and only
-  then returns `downstream_failure`, so a wobbling service is usually invisible
-  to you. A 4xx is never retried — a rejected content type or payload fails the
-  same way every time. `upload_complete` and `submit_engagement` do **not**
-  self-retry, so "retry once" still applies to them.
+- **No remote tool retries for you.** A 4xx fails the same way every time — a
+  rejected content type or payload is not worth repeating — and a
+  `downstream_failure` reaches you on the first 5xx, so "retry once" applies to
+  `get_upload_target`, `upload_complete` and `submit_engagement` alike.
 - Verify `upload_file` returned `ok: true` before calling `upload_complete`.
 
 ## Guidance
 
-- Never print presigned `uploadUrl`s, part URLs, or the API token to chat or a
+- Never print presigned `upload_url`s, part URLs, or the API token to chat or a
   file — they are short-lived secrets. `upload_file` already keeps them local.
 - **Fallback (single-PUT only):** if the local server can't start, a small file
   can still be uploaded with a plain streamed `curl -X PUT --upload-file <file>
-  -H "Content-Type: <contentType>" "<uploadUrl>"`. There is no shell fallback for
+  -H "Content-Type: <contentType>" "<upload_url>"`. There is no shell fallback for
   multipart — use `upload_file`.

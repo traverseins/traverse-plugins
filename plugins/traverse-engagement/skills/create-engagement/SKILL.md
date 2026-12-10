@@ -26,18 +26,20 @@ the `coverage-analysis` and `document-upload` sub-skills for the back half.
 Ask the broker for a short `work_description` (e.g. "Acme Mfg GL/Property
 renewal") and call `authenticate` on the `traverse-engagements` MCP server.
 **Keep the `role` it returns.** It decides where the broker and agency come
-from: see *Who an engagement is filed under* in `traverse-auth`. On an agency
-key, the broker's name and email come from the session, so don't ask for them.
-If any tool later returns an auth error, follow `traverse-auth`.
+from: see *Who an engagement is filed under* in `traverse-auth`. If any tool
+later returns an auth error, follow `traverse-auth`.
 
 ## Phase 1 — Create the engagement project
 
 Collect just enough to name the project:
 
-- **On a `TRAVERSE_SERVICE` key only:** the broker's `name` and `email` and the
-  agency's `agencyOrgId`, typed by the user. Never take them from the session
-  or infer them (see `traverse-auth`). Echo the `agencyOrgId` back.
-- Client `name` (and optional `amsAccountId`).
+- **The broker:** the `name` and work `email` of the person who owns this
+  engagement, typed by the broker or already given in this session; on a
+  `TRAVERSE_SERVICE` key, also the agency's `agencyOrgId`, typed by the user.
+  Never take them from the session identity or infer them (see `traverse-auth`).
+  Echo the `agencyOrgId` back.
+- Client `name` (and the client's AMS account id, `amsAccountId`, if the broker
+  has it).
 - **One identifier for the insured**, required at submit — either the
   **website URL** (`insuredWebsite`), or a **registration number with its kind**
   (`businessRegistrationNumber` + `businessRegistrationNumberSource`, e.g. a
@@ -47,17 +49,20 @@ Collect just enough to name the project:
   from the documents in Phase 2 and confirm before Phase 4. It must come from a
   document or from the broker — **never infer a domain or guess a kind**
   (see Phase 6).
-- `targetEffective` and `respondBy` dates (ISO `YYYY-MM-DD`).
+- `targetEffective` and `respondBy` dates (ISO `YYYY-MM-DD`) when the broker
+  has them. Both are optional; leave a date out rather than guess it.
+  `targetEffective` must be today or later, and `respondBy` on or before it.
 - Placement objectives in free text (seeds `brokerNotes`).
 - Coverage lines of interest (refined later by `coverage-analysis`).
 - Optionally, the broker's own reference for this engagement
-  (`integrationReferenceId`) — their id for it in their system. Offer it once;
-  take only what they type. **Never invent one** (see Phase 6).
+  (`integrationReferenceId` in the manifest) — their id for it in their system.
+  Offer it once; take only what they type. **Never invent one** (see Phase 6).
 
 Derive a slug from the client name (lowercase, hyphenated) and create the project
 under the current working directory:
 
-- `engagements/<client-slug>-<targetEffective>/`
+- `engagements/<client-slug>-<targetEffective>/` (today's date in place of
+  `targetEffective` when there is none)
   - `documents/` — client materials to submit (loss runs, dec pages, SOV,
     applications, financials).
   - `benchmark/` — the agency coverage benchmark.
@@ -67,12 +72,12 @@ under the current working directory:
 Write `engagement.json` at the project root as the manifest and single source of
 truth for the run:
 
-- `broker`: `{ name, email }`: from the session on an agency key, or as the
-  user typed them on a `TRAVERSE_SERVICE` key, plus `agencyOrgId` on a service
-  key only.
-- `client`: `{ name, amsAccountId? }`.
+- `broker`: `{ name, email }` as the user gave them, plus `agencyOrgId` on a
+  `TRAVERSE_SERVICE` key only.
+- `client`: `{ name, amsAccountId? }`. `amsAccountId` stays in the manifest; at
+  submit it travels in `metadata` (Phase 6).
 - `coverages`: `[]` (filled after analysis).
-- `respondBy`, `targetEffective`, `brokerNotes`.
+- `respondBy`, `targetEffective` (`null` when the broker has none), `brokerNotes`.
 - `insuredWebsite`: the insured's public website URL, or `null` until it is
   resolved from a document or from the broker. Never write an inferred domain.
 - `businessRegistrationNumber` / `businessRegistrationNumberSource`: the
@@ -82,15 +87,15 @@ truth for the run:
   two identifiers must be non-null before Phase 6.
 - `documents`: `[]` — appended as materials land: `{ path, source, originalName,
   contentType, approved?, documentId? }`. `approved` is set at the Phase 4 review.
-- `engagementRequestId`: `null` — filled at submit (Phase 6). This is the
-  durable handle for the engagement; see there for why it is the only id.
-- `engagementId`: `null` — stays null until a read returns the real id. Never
-  write a guess here.
-- `followUps`: `[]` — one `{ engagementRequestId, documentIds }` for each later
-  request that adds a file after submit (see *Adding a left-out file later* in
-  `document-upload`).
+- `engagementId`: `null` — filled at submit (Phase 6) with the `id` the
+  response returns. Never write a guess here. A manifest written before plugin
+  1.17.0 holds an `engagementRequestId` instead; the read tools still accept it.
+- `followUps`: `[]` — one `{ engagementId, documentIds }` for each later submit
+  that adds a file (see *Adding a left-out file later* in `document-upload`),
+  with the `id` that submit returned.
 - `integrationReferenceId`: the broker's own reference, or omit the key entirely
-  if they did not give one. Never write a value you constructed.
+  if they did not give one. Never write a value you constructed. Like
+  `amsAccountId`, it stays in the manifest and travels in `metadata` at submit.
 - `status`: `"gathering"`.
 
 Tell the broker this directory is the durable home for the engagement.
@@ -172,29 +177,45 @@ For each `engagement.json.documents` entry marked `approved: true`, and no other
 file in `documents/`, invoke the `document-upload` skill: `stage_file` with the
 local `path` → `get_upload_target` (always pass `sizeBytes`) → `upload_file`
 (single or multipart, chosen by size) → `upload_complete`. Record each returned
-`documentId` on that entry. Per-file failure policy: re-request the target and
-retry once; if it still fails, ask the broker whether to proceed without that
-file.
+`document_id` on that entry as `documentId`. Per-file failure policy: re-request
+the target and retry once; if it still fails, ask the broker whether to proceed
+without that file.
 
 ## Phase 6 — Submit
 
+Before the gate, list the agency's engagements with `get_engagements` (pass
+`{ agencyOrgId }` on a `TRAVERSE_SERVICE` key) and keep every row's `id`.
+Traverse keeps one engagement per agency and insured: submitting for an insured
+that already has one at this agency adds the documents to that engagement, and
+leaves its coverages, dates and notes as they are (see *The engagement `id` is
+the handle to keep* in `engagement`). If a row's `insured_org` looks like this insured (its
+`domain_name` is the insured's website domain, or its name or registration
+number matches), say so in the summary. The list holds the newest
+200 per agency, so an older engagement may not be in it.
+
 > ⚠️ **Confirmation gate (submit).** This files the engagement on the broker's
 > behalf. The approved documents are already uploaded; show a short summary
-> (client, coverages, the uploaded document count, and on a `TRAVERSE_SERVICE`
-> key the broker's name and email and the `agencyOrgId`) and get an explicit
-> "yes".
+> (client, coverages, the uploaded document count, the broker's name and work
+> email, and on a `TRAVERSE_SERVICE` key the `agencyOrgId`) and get an explicit
+> "yes". Traverse adds that broker to the agency as an active user if they
+> aren't one yet, so the address must be right.
 
 If the broker asks for a left-out file at this gate, add it as *Adding a left-out
 file later* in `document-upload` describes: upload it, set `approved: true` and
 its `documentId` on its entry, and show this summary again with the new count.
 
 Call `submit_engagement` with `broker` (from `engagement.json`, including
-`agencyOrgId` on a service key and never otherwise), `client`, the approved `coverages`,
-`respondBy`, `targetEffective`, `documentIds`, the insured identifier from
-`engagement.json` (`insuredWebsite`, **or** `businessRegistrationNumber` +
-`businessRegistrationNumberSource`), `brokerNotes`, and a stable
-`idempotencyKey` derived from the client and `targetEffective` (e.g.
-`acme-mfg-2026-07-01`) so a retry never creates a duplicate.
+`agencyOrgId` on a service key and never otherwise), `client` as `{ name }`
+only, the approved `coverages`, `respondBy` and `targetEffective` when set,
+`documentIds`, the insured identifier from `engagement.json` (`insuredWebsite`,
+**or** `businessRegistrationNumber` + `businessRegistrationNumberSource`), and
+`brokerNotes`. Send the broker's own identifiers in `metadata`, each only when
+`engagement.json` has it: `"ams_account_id"` from `client.amsAccountId` and
+`"integration_reference_id"` from `integrationReferenceId`. Leave `metadata` out
+when there is neither. `client.amsAccountId` itself is refused with
+`validation_failed`, and the `integrationReferenceId` argument is being retired,
+so don't send it. A retry is safe: calling again for the same agency and insured
+returns the same engagement rather than a duplicate.
 
 > ⚠️ **The insured needs one identifier — source it, don't invent it.** Pass
 > `insuredWebsite`, OR `businessRegistrationNumber` together with
@@ -214,56 +235,53 @@ Call `submit_engagement` with `broker` (from `engagement.json`, including
 > insured's site is shared with another insured is the thing the registration
 > number exists to avoid.
 
-Never pass `options` — it is reserved for internal processing directives and
-rejects anything it does not recognize with `validation_failed`.
+Send `integration_reference_id` **only** if the broker supplied a reference in
+Phase 1.
 
-Pass `integrationReferenceId` **only** if the broker supplied one in Phase 1.
-
-> ⚠️ **Never invent an `integrationReferenceId`.** Omit the field when the broker
-> did not give you a value. Do not derive it from the client name, the project
-> slug, the `idempotencyKey`, a date, or a generated UUID — a fabricated
-> reference looks authoritative, resolves to nothing in the broker's system, and
-> is permanent on the engagement. A value seen in a document is not
-> broker-supplied either: you may ask about it, never adopt it.
+> ⚠️ **Never invent the broker's reference.** Leave it out when the broker did
+> not give you a value. Do not derive it from the client name, the project slug,
+> a date, or a generated UUID — a fabricated reference looks authoritative,
+> resolves to nothing in the broker's system, and is permanent on the
+> engagement. A value seen in a document is not broker-supplied either: you may
+> ask about it, never adopt it.
 >
 > When they do supply one, echo the exact string back for confirmation and check
-> it identifies **this placement, not the client**. An AMS *account* id, a client
-> name, or a policy number gets reused across future engagements, and
-> `get_engagement` then returns `validation_failed` for ambiguity rather than the
-> engagement.
+> it identifies **this placement, not the client**. An AMS *account* id has its
+> own key, and a client name or a policy number gets reused across future
+> engagements, so a search by it would return every one of them.
 
-The response is `{ engagementRequestId, status, receivedAt }`, plus
-`integrationReferenceId` when you supplied one. **Record the
-`engagementRequestId`** in `engagement.json` and set `status: "submitted"`.
-
-That id is the durable handle for this engagement — every read tool accepts it
-wherever an `engagementId` is asked for.
-
-**There is deliberately no `engagementId` in this response.** Which engagement
-the request resolves to is not knowable at submit time, because Traverse may
-extend a recent engagement for the same agency and insured instead of creating
-one. Leave `engagementId` null in `engagement.json` and never write a guess.
-Fill it in later from the `engagement_id` on a `get_engagement` payload, once
-processing has created the engagement.
+The response is the engagement itself: `{ id, processing_status, updated_at,
+agency_org, insured_org, coverages, documents, metadata, broker,
+submission_summary }`. **Record its `id` as `engagementId`** in
+`engagement.json` and set `status: "submitted"`. That id is the real engagement
+id, and every read tool takes it.
 
 ## Phase 7 — Confirm
 
-The request is submitted; the engagement itself is created **asynchronously**, so
-it is not readable yet. Say that plainly rather than presenting the id as a
-confirmed record — an engagement plan email will arrive shortly, and a read in
-the first moments after submit returns `engagement_not_found` by design.
+If the `id` was among the engagements listed before the gate, Traverse added
+this submission to the engagement it already had for the insured: say so, and
+that only the documents were added — the coverages, dates and notes it already
+had are unchanged. If you sent `metadata` and the response's `metadata` differs
+from it, that engagement kept the metadata it already had: say the AMS id or
+reference wasn't stored, so a search by it won't find this engagement.
 
-On a `TRAVERSE_SERVICE` key, verify the engagement is listed under the agency
+On a `TRAVERSE_SERVICE` key, verify the engagement was filed under the agency
 before confirming, as `traverse-auth` describes, and name the agency in the
-summary. If it isn't listed, say it is not confirmed under that agency.
+summary. If it isn't confirmed, say so.
+
+If `broker.status` is `integration`, no broker is on the engagement and nothing
+goes to a market until one is assigned; offer `assign_broker` (see
+`engagement-status`).
 
 Summarize what was submitted (client, coverages, document count, and by name any
-document the broker left out) and note the `engagementRequestId` is stored in
-`engagement.json`. Where files were left out, say any of them can still be added.
-If the broker asks, follow *Adding a left-out file later* in `document-upload`,
-resubmitting from `engagement.json`, then set that entry to `approved: true` with
-its `documentId` and append `{ engagementRequestId, documentIds }` for the
-follow-up to `followUps`. Offer the `engagement-status` skill (or
+document the broker left out) and note the `engagementId` is stored in
+`engagement.json`. Say that Traverse is now reading the documents and matching
+markets (`processing_status: "in_progress"`), and that the broker's engagement
+plan email follows once it has. Where files were left out, say any of them can
+still be added. If the broker asks, follow *Adding a left-out file later* in
+`document-upload`, resubmitting from `engagement.json`, then set that entry to
+`approved: true` with its `documentId` and append `{ engagementId, documentIds }`
+for the follow-up to `followUps`. Offer the `engagement-status` skill (or
 `/traverse-engagement:status`) to check on it, `finalize_session` to close out,
 or another engagement. The project directory remains the durable record.
 

@@ -209,8 +209,9 @@ client information already in the session, **confirms once** before anything
 leaves (the summary lists every document you added to the session, and you
 approve that list or take files off it), uploads the documents you approved, and
 reports `<Client> engagement created on Traverse. Ready for portal assistant
-use.` It asks only for what the session is missing (typically the insured's
-website or registration number, or a respond-by date) and never invents them.
+use.` It asks only for what the session is missing (typically your name and
+work email as the broker, and the insured's website or registration number) and
+never invents them.
 
 **Check on an engagement** — where the placement stands, which markets have
 responded, what quotes have come in, and what is still open:
@@ -221,40 +222,51 @@ responded, what quotes have come in, and what is still open:
 
 ## Reading an engagement back
 
-`submit_engagement` returns `{ engagementRequestId, status, receivedAt }`, plus
-`integrationReferenceId` when one was supplied. **The `engagementRequestId` is
-the handle to keep** — every read tool accepts it wherever an `engagementId` is
-asked for. In a Cowork project it is written to `engagement.json`.
+`submit_engagement` returns the engagement itself — `{ id, processing_status,
+updated_at, agency_org, insured_org, coverages, documents, metadata, broker,
+submission_summary }`. **Its `id` is the handle to keep**: the real engagement
+id, which every read tool takes. In a Cowork project it is written to
+`engagement.json` as `engagementId`. Engagements submitted with versions before
+1.17.0 were recorded by an `engagementRequestId` instead; the read tools still
+accept it.
 
-There is deliberately **no** `engagementId` in that response. Which engagement
-the request resolves to is not knowable at submit time: the request is processed
-asynchronously and Traverse may extend a recent engagement for the same agency
-and insured rather than create a new one, so any id returned at submit would be
-a guess that breaks on exactly those paths. The real id arrives with the first
-successful read — `engagement_id` on a `get_engagement` payload, or a row from
-`get_engagements`.
+**Traverse keeps one engagement per agency and insured.** Submitting again for
+an insured that already has an engagement at your agency (the same website or
+registration number) returns that engagement instead of creating another: new
+documents are added and it is processed again, but its coverages, broker, dates
+and notes are kept wherever it already has them. That makes a retry safe, and it
+is how a file is added after submit. It also means a renewal or a new placement
+for an insured you have submitted before lands on the existing engagement, so the
+flows look for one before submitting and tell you when that is what happened.
 
 Two consequences worth knowing:
 
-- **A just-submitted engagement is not readable immediately.** Reads return
-  `engagement_not_found` — or `engagement_not_ready`, once it exists but has no
-  agency resolved yet — until asynchronous processing creates it. Both are
-  normal; neither means your credentials are wrong. The status skill backs off
-  and retries rather than reporting a failure.
-- **Change detection lives on submissions and tasks, not the engagement.** Poll
-  with `include: ["submissions"]` and `get_engagement_tasks`, and compare
+- **Processing continues after submit.** The engagement can be read straight
+  away, but Traverse is still reading the documents and matching markets: its
+  `processing_status` stays `in_progress`, with no submissions yet, until that
+  is done. A read in the first seconds can return `engagement_not_found` or
+  `engagement_not_ready`; both are normal, and neither means your credentials
+  are wrong. The status skill backs off and retries rather than reporting a
+  failure.
+- **Change detection lives on submissions and tasks.** Poll with
+  `include: ["submissions"]` and `get_engagement_tasks`, and compare
   `updated_at` / `updatedAt` against the previous read. A task's `updatedAt` is
   null until it is first modified, so a null becoming a timestamp is itself a
-  change.
+  change. The engagement's own `updated_at` says that something moved, not what.
 
-An engagement can also carry an `integrationReferenceId` — your own id for it in
-your own system — which then works as a lookup key on `get_engagement`,
-`get_engagement_tasks`, and as a filter on `get_engagements`. Supply it
-at submit time if you want one; the plugin passes through exactly what you type
-and **never invents a value**, because a fabricated reference is permanent on the
-engagement and resolves to nothing on your side. Use something unique to the
-placement rather than to the client: an account-level id gets reused across
-future engagements and makes the lookup ambiguous.
+Your own identifiers go in the engagement's `metadata`: your reference for the
+engagement as `integration_reference_id`, and the client's AMS account id as
+`ams_account_id`. `get_engagements` can search by either and returns every
+match, since nothing makes a value unique, so use a reference unique to the
+placement: an account-level one matches every engagement for that client.
+Supply them at submit time if you want them; the plugin passes through exactly
+what you type and **never invents a value**, because a fabricated reference
+resolves to nothing on your side. Traverse sets an engagement's `metadata` only
+once: a later submit that lands on the same engagement can't add to it or
+change it, and the plugin tells you when that happens. The engagement `id`
+stays the handle; the metadata is for finding it again. A reference given with
+a plugin version before 1.17.0 was stored outside `metadata`, so a metadata
+search won't find it.
 
 ## Prerequisites
 
@@ -283,7 +295,8 @@ lists one name per flow rather than two:
   shared `error_code` table every other skill refers to. Reached via
   `/traverse-engagement:engagement`.
 - `skills/engagement-status` — read a submitted engagement back: submissions,
-  quotes, and tasks. Reached via `/traverse-engagement:status`.
+  quotes, and tasks; also names or changes its broker (`assign_broker`). Reached
+  via `/traverse-engagement:status`.
 
 `skills/traverse-conventions` holds the output rules the other skills follow. It
 is also `user-invocable: false`, since only those skills use it.
@@ -316,15 +329,19 @@ useful on its own:
   engagement is submitted. In the Cowork flows (`new-engagement`,
   `prep-for-portals`) the broker also approves the full list of documents before
   anything is uploaded, and only the approved list is uploaded. A file left out
-  can be added at any point, including after submit, as a follow-up request that
-  Traverse may fold into the recent engagement.
-- **With a `TRAVERSE_SERVICE` key**, every flow asks for the broker's name and
-  email and the agency's org id before submitting, and never fills them in from
-  the session. A service key belongs to no agency, so without them the
-  engagement would be filed with no agency and no real broker. After submitting,
-  the flow checks the engagement is listed under that agency before reporting
-  success. An agency key needs none of this: its agency and broker come from the
-  session. The rules live in the `traverse-auth` skill.
+  can be added at any point, including after submit: it is uploaded and added to
+  the same engagement, which Traverse then processes again.
+- **Every flow names a real broker.** The broker on an engagement is the person
+  who owns it — their name and work email, as you give them — and never the API
+  key's own identity. Traverse adds that person to the agency as an active user
+  if they aren't one yet (no invitation is sent), so the flows show the address
+  at the confirmation step.
+- **With a `TRAVERSE_SERVICE` key**, every flow also asks for the agency's org
+  id before submitting, and never fills it in from the session: a service key
+  belongs to no agency, and Traverse refuses a service-key submit without one.
+  After submitting, the flow checks the engagement was filed under that agency
+  before reporting success. On an agency key, the agency comes from the key. The
+  rules live in the `traverse-auth` skill.
 - Documents upload via the local `upload_file` tool, which streams bytes from
   disk to the presigned S3 target. Large files use presigned **multipart** part
   URLs automatically (chosen by the remote server from the file size); smaller

@@ -16,35 +16,38 @@ Starting context (optional): **$ARGUMENTS**
 Work through the `create-engagement` phases, pausing for input where needed:
 
 1. **Authenticate** — short `work_description`, then `authenticate`. Keep the
-   `role`: on a `TRAVERSE_SERVICE` key, collect the broker's `name` + `email`
-   and the agency's `agencyOrgId` from the user (never inferred; see
-   `traverse-auth`).
+   `role`. Collect the broker's `name` + work `email` from the user, and on a
+   `TRAVERSE_SERVICE` key the agency's `agencyOrgId` too (never inferred, never
+   the key's own identity; see `traverse-auth`).
 2. **Create the project** — `engagements/<client-slug>-<targetEffective>/`
-   (`documents/`, `benchmark/`, `artifacts/`, `notes/`) + an `engagement.json`
-   manifest.
+   (today's date when there is no `targetEffective`), with `documents/`,
+   `benchmark/`, `artifacts/`, `notes/` + an `engagement.json` manifest.
 3. **Acquire materials** into the project — local drag-drop, Google Drive,
    OneDrive/SharePoint, Gmail/Outlook attachments, Salesforce (`sf`), and the
    agency benchmark. Confirm before downloading from any share/mailbox.
 4. **Analyze coverage** — recommended `coverages`, retentions, T&C, `brokerNotes`.
-5. **Review gate** — explicit broker sign-off on coverage (showing broker and
-   `agencyOrgId` on a service key); never submit without it. Also show the full
+5. **Review gate** — explicit broker sign-off on coverage (showing the broker,
+   and the `agencyOrgId` on a service key); never submit without it. Also show the full
    list of documents to upload and get the broker's approval of it, which is
    mandatory, before anything is uploaded.
 6. **Upload** the approved documents (`stage_file` → `get_upload_target` →
-   `upload_file` → `upload_complete`); collect `documentId`s.
-7. **Submit** — `submit_engagement` with `broker` (plus `agencyOrgId` on a
-   service key only), one insured identifier from
+   `upload_file` → `upload_complete`); record each `document_id`.
+7. **Submit** — first list the agency's engagements (`get_engagements`) and
+   keep their ids; flag any that looks like this insured at the submit gate.
+   Then `submit_engagement` with `broker` (plus `agencyOrgId` on a service key
+   only), `client` as `{ name }`, and one insured identifier from
    `engagement.json` or the documents: `insuredWebsite`, **or**
-   `businessRegistrationNumber` + `businessRegistrationNumberSource` (both, or
-   it is rejected). Ask the broker rather than inferring a domain or guessing a
-   kind. Plus a stable `idempotencyKey`, and never `options`. Pass
-   `integrationReferenceId` only if the broker supplied one; **never invent it.**
-   Record the returned `engagementRequestId` in `engagement.json` — that is the
-   durable handle every read tool accepts. The
-   response carries **no** `engagementId`; leave that field null rather than
-   guessing one.
-8. **Confirm** — on a service key, first verify the engagement is listed
-   under the agency (`traverse-auth`). The engagement is created asynchronously,
-   so it is not readable right away. Summarize what was submitted, including any
-   documents the broker left out (which can still be added), and offer
-   `/traverse-engagement:status` to check on it.
+   `businessRegistrationNumber` + `businessRegistrationNumberSource` (both, or it
+   is rejected). Ask the broker rather than inferring a domain or guessing a
+   kind. The broker's own identifiers go in `metadata`, only if they supplied
+   them: `ams_account_id` and `integration_reference_id`; **never invent
+   either**, and never send the `integrationReferenceId` argument.
+   Record the returned `id` as `engagementId` in `engagement.json` — the real
+   engagement id every read tool takes.
+8. **Confirm** — if the `id` was already listed, say Traverse added this to the
+   engagement it already had for the insured, and if the response's `metadata`
+   isn't what you sent, that the AMS id or reference wasn't stored. On a service
+   key, verify the
+   agency (`traverse-auth`). Summarize what was submitted, including any
+   documents the broker left out (which can still be added), say Traverse is now
+   processing it, and offer `/traverse-engagement:status` to check on it.

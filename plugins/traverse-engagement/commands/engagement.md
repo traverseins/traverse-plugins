@@ -35,7 +35,8 @@ Work through these steps, pausing for input where needed:
    retentions/deductibles, T&C flags, and a `brokerNotes` block.
 4. **Review gate.** First list the agency's engagements with `get_engagements`
    (`{ agencyOrgId }` on a service key), keep their ids, and flag any that looks
-   like this insured: Traverse keeps one engagement per agency and insured.
+   like this insured: Traverse may add this submission to an engagement that
+   has had activity in the last 30 days.
    Present the recommendations and notes, the broker's name and work email, and
    the `agencyOrgId` on a service key; get explicit broker approval or edits. Do
    not proceed without sign-off.
@@ -53,15 +54,18 @@ Work through these steps, pausing for input where needed:
    `brokerNotes`. Add `metadata` only with what the broker gave:
    `"ams_account_id"` for an AMS account id, `"integration_reference_id"` for
    their own reference — **never invent either**, and never send the
-   `integrationReferenceId` argument. A retry is safe: the same agency and
-   insured return the same engagement.
-7. **Report.** Keep the engagement `id` the response returns — the real id every
-   read tool takes. If it was among the ids listed in step 4, say Traverse added
-   this to the engagement it already had for the insured, whose coverages, dates
-   and notes are unchanged; if the response's `metadata` isn't what you sent,
-   add that the AMS id or reference wasn't stored. On a service key, check the
-   response's `agency_org`
-   is the agency named (`traverse-auth`). If `broker.status` is `integration`,
-   nothing goes to a market until a broker is assigned: offer `assign_broker`.
-   Summarize what was submitted, say Traverse is now processing it, and offer
-   `/traverse-engagement:status` or `finalize_session`.
+   `integrationReferenceId` argument. Call it **once** per approval and never
+   retry it on your own; after a `downstream_failure` it may or may not have
+   been queued, so tell the broker and search (step 7).
+7. **Confirm and report.** The response's `id` is provisional: Traverse creates
+   the engagement asynchronously. Confirm it with a read, searching if it
+   never resolves, as *Confirming a submit* in `engagement-status` §2
+   describes, and keep the `id` the read returns. Take every result from that
+   read: if the id was among those listed in step 4, say Traverse added this to
+   that engagement; if the read's `metadata` isn't what you sent, say the AMS
+   id or reference wasn't stored; if its `broker` isn't the person named, say
+   so and offer `assign_broker`; on a service key, verify the agency from the
+   read (`traverse-auth`). If nothing confirms it, say it was submitted but
+   isn't confirmed yet. Summarize what was submitted, say Traverse is now
+   processing it, and offer `/traverse-engagement:status` or
+   `finalize_session`.

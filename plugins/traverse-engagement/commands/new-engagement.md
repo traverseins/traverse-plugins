@@ -42,12 +42,17 @@ Work through the `create-engagement` phases, pausing for input where needed:
    kind. The broker's own identifiers go in `metadata`, only if they supplied
    them: `ams_account_id` and `integration_reference_id`; **never invent
    either**, and never send the `integrationReferenceId` argument.
-   Record the returned `id` as `engagementId` in `engagement.json` — the real
-   engagement id every read tool takes.
-8. **Confirm** — if the `id` was already listed, say Traverse added this to the
-   engagement it already had for the insured, and if the response's `metadata`
-   isn't what you sent, that the AMS id or reference wasn't stored. On a service
-   key, verify the
-   agency (`traverse-auth`). Summarize what was submitted, including any
+   Call it once per approval, never retrying on your own. Record the returned
+   `id` as `engagementId` in `engagement.json` with `engagementConfirmed:
+   false`: it is provisional until a read confirms it.
+8. **Confirm** — read the engagement back as *Confirming a submit* in
+   `engagement-status` §2 describes (searching if the id never resolves),
+   overwrite `engagementId` with the `id` the read returns and set
+   `engagementConfirmed: true`. From that read: if the `id` was already
+   listed, say Traverse added this to that engagement; if its `metadata` isn't
+   what you sent, say the AMS id or reference wasn't stored; if its `broker`
+   isn't the person named, offer `assign_broker`. On a service key, verify the
+   agency (`traverse-auth`). If nothing confirms it, say so and leave it to
+   `/traverse-engagement:status`. Summarize what was submitted, including any
    documents the broker left out (which can still be added), say Traverse is now
    processing it, and offer `/traverse-engagement:status` to check on it.

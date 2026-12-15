@@ -55,36 +55,44 @@ got:
   per-document flow below for the file, add its `document_id` to the ones being
   submitted, and show the submit summary again, with the new count, for a fresh
   "yes".
-- **Already submitted.** Traverse keeps one engagement per agency and insured:
-  calling `submit_engagement` again for the same insured returns the engagement it
-  already made, adds any new `documentIds` to it, and processes it again. That is
-  how a late file goes in, and the same route serves any file a broker wants to
-  add to a submitted engagement, in any flow.
+- **Already submitted.** No tool attaches a document to an existing engagement.
+  A new request for the same agency and insured may be folded into a recent
+  engagement instead of creating another (one with activity in the last 30
+  days), so a late file goes in as a follow-up request. The same route serves
+  any file a broker wants to add to a submitted engagement, in any flow.
   1. **Confirm it in one line**, such as *"Add financials.xlsx to Acme's
-     engagement? This uploads it to Traverse and adds it to the engagement, which
-     Traverse then processes again. Say yes."* Wait for the yes.
+     engagement? This uploads it and sends Traverse a follow-up request. Say yes."*
+     Wait for the yes.
   2. **Upload the file** with the per-document flow below.
-  3. **Call `submit_engagement` again.** Send the first request's `broker` (with
-     `agencyOrgId` on a service key), `client`, `coverages`, insured identifier,
-     `brokerNotes` and `metadata` unchanged, with `documentIds` holding **only the
-     files being added**. Leave out `respondBy` and `targetEffective`. Traverse
-     finds the engagement by agency and insured, so the insured identifier
-     (`insuredWebsite`, or the registration number pair) must be exactly the one
-     first sent: a different one opens a second engagement. Everything else
-     resent here changes nothing, because Traverse fills only what the engagement
-     lacks; the dates are left out because a date now in the past is refused. The first request's values are in `engagement.json` or in the
-     session. If they are no longer in front of you, ask the broker and don't
-     rebuild them. An `engagement.json` written before plugin 1.17.0 on an agency
-     key may hold the key's own `@keys.traverse.com` identity as the broker,
-     which Traverse now refuses: ask the broker for their name and work email
-     instead.
-  4. **Check where it landed.** Compare the returned `id` with the engagement's id
-     (`engagementId` in `engagement.json`, or the first submit's `id`). An
-     `engagement.json` written before plugin 1.17.0 holds an `engagementRequestId`
-     instead: read it with `get_engagement` and compare the `id` that comes
-     back. Same id: say the file is on the engagement and Traverse is
-     processing it again. A different id: say Traverse filed the file under a new
-     engagement, give both ids, and don't submit again.
+  3. **Call `submit_engagement` again, once.** Send the first request's `broker`
+     (with `agencyOrgId` on a service key), `client`, `coverages`, insured
+     identifier and `brokerNotes` unchanged, so Traverse reads it as the same
+     agency and insured, with these differences: `documentIds` holds **only the
+     files being added**; `respondBy` and `targetEffective` are **left out**,
+     because a date now in the past is refused; and `metadata` keeps
+     `ams_account_id` but **leaves out `integration_reference_id`**. If the
+     follow-up lands on a new engagement, two engagements carrying the same
+     reference would both come back from a metadata search. The insured
+     identifier (`insuredWebsite`, or the registration number pair) must be
+     exactly the one first sent: a different one opens a second engagement. The
+     first request's values are in `engagement.json` or in the session. If they
+     are no longer in front of you, ask the broker and don't rebuild them. An
+     `engagement.json` written before plugin 1.17.0 on an agency key may hold
+     the key's own `@keys.traverse.com` identity as the broker: ask the broker
+     for their name and work email instead.
+  4. **Check where it landed.** Read the **original** engagement back with
+     `get_engagement` (its confirmed `engagementId`; for an `engagement.json`
+     from before plugin 1.17.0, its `engagementRequestId`; if it is still
+     unconfirmed, confirm it first as `engagement-status` §2 describes) and look
+     for the file in its `documents`, by `document_id` or, failing that, by
+     filename. The follow-up is processed asynchronously, so if the file isn't
+     listed yet, back off and read again: roughly 5s, 15s and 30s, then 60s
+     twice. Listed: say it is on the engagement. Still missing: say the
+     follow-up was submitted but the file **isn't confirmed** on the
+     engagement, since Traverse may have filed it separately, for example when
+     the engagement has had no activity for 30 days; run *Confirming a submit*
+     on the follow-up's own `id` to find where it went, and give both ids.
+     **Don't submit again.**
 
 ## Per-document flow
 
@@ -180,16 +188,19 @@ Remote `error_code`s on this path:
 | `size_rejected`, `content_type_rejected` | The file itself is refused. Do not retry — tell the broker which file and why. |
 | `validation_failed` | The message names the offending argument (e.g. a malformed `parts` entry, or an ETag that doesn't match the part's PUT). Fix and retry. |
 | `rate_limited` | Back off, then retry. |
-| `downstream_failure` | Transient — retry once, then report it. |
+| `downstream_failure` | From `upload_complete`: transient — retry once, then report it. **Not from `get_upload_target`**, which already retried a documents-service 5xx up to 3 times with backoff before answering. That one is an exhausted call, not a blip: report it rather than immediately re-calling. **Not from `submit_engagement`** either, where it is ambiguous: see the `engagement` skill's Errors table. |
 | `unauthenticated` | Re-run `authenticate`; if it persists, follow `traverse-auth`. |
 
 - **Per-file retry policy.** If a file fails to upload, re-request its target and
   retry once. If it still fails, ask the broker whether to proceed **without**
   that file rather than silently dropping or blocking it.
-- **No remote tool retries for you.** A 4xx fails the same way every time — a
-  rejected content type or payload is not worth repeating — and a
-  `downstream_failure` reaches you on the first 5xx, so "retry once" applies to
-  `get_upload_target`, `upload_complete` and `submit_engagement` alike.
+- **`get_upload_target` self-heals a server-side blip.** It retries a
+  documents-service 5xx internally (3 attempts, exponential backoff) and only
+  then returns `downstream_failure`, so a wobbling service is usually invisible
+  to you. A 4xx is never retried — a rejected content type or payload fails the
+  same way every time. `upload_complete` does **not** self-retry, so "retry
+  once" still applies to it. `submit_engagement` is never retried
+  automatically: it is called once per approval.
 - Verify `upload_file` returned `ok: true` before calling `upload_complete`.
 
 ## Guidance

@@ -87,12 +87,22 @@ truth for the run:
   two identifiers must be non-null before Phase 6.
 - `documents`: `[]` — appended as materials land: `{ path, source, originalName,
   contentType, approved?, documentId? }`. `approved` is set at the Phase 4 review.
-- `engagementId`: `null` — filled at submit (Phase 6) with the `id` the
-  response returns. Never write a guess here. A manifest written before plugin
-  1.17.0 holds an `engagementRequestId` instead; the read tools still accept it.
-- `followUps`: `[]` — one `{ engagementId, documentIds }` for each later submit
-  that adds a file (see *Adding a left-out file later* in `document-upload`),
-  with the `id` that submit returned.
+- `engagementId`: `null` — filled at submit (Phase 6) with the provisional `id`
+  the response returns, then overwritten in Phase 7 with the `id` the
+  confirming read returns. Never write a guess here. A manifest written before
+  plugin 1.17.0 holds an `engagementRequestId` instead; the read tools still
+  accept it.
+- `engagementConfirmed`: `false` at submit, `true` once a read has confirmed
+  `engagementId` (Phase 7, or a later `/traverse-engagement:status`). A
+  manifest with an `engagementId` and no `engagementConfirmed` key was written
+  by plugin 1.17.0: treat it as confirmed.
+- `followUps`: `[]` — one `{ engagementId, engagementConfirmed, documentIds }`
+  for each later submit that adds a file (see *Adding a left-out file later* in
+  `document-upload`), handled the same way: the provisional `id` that submit
+  returned, overwritten once a read confirms where it went.
+- The insured identifier above and each entry's `documentId` stay in the
+  manifest after submit: `/traverse-engagement:status` needs them to search for
+  an engagement whose id hasn't been confirmed.
 - `integrationReferenceId`: the broker's own reference, or omit the key entirely
   if they did not give one. Never write a value you constructed. Like
   `amsAccountId`, it stays in the manifest and travels in `metadata` at submit.
@@ -184,11 +194,11 @@ without that file.
 ## Phase 6 — Submit
 
 Before the gate, list the agency's engagements with `get_engagements` (pass
-`{ agencyOrgId }` on a `TRAVERSE_SERVICE` key) and keep every row's `id`.
-Traverse keeps one engagement per agency and insured: submitting for an insured
-that already has one at this agency adds the documents to that engagement, and
-leaves its coverages, dates and notes as they are (see *The engagement `id` is
-the handle to keep* in `engagement`). If a row's `insured_org` looks like this insured (its
+`{ agencyOrgId }` on a `TRAVERSE_SERVICE` key) and keep every row's `id` for
+Phase 7. When this insured already has an engagement at the agency that has had
+activity in the last 30 days, Traverse may add this submission to it instead of
+opening a new one (see *The engagement `id` is the handle to keep* in
+`engagement`). If a row's `insured_org` looks like this insured (its
 `domain_name` is the insured's website domain, or its name or registration
 number matches), say so in the summary. The list holds the newest
 200 per agency, so an older engagement may not be in it.
@@ -197,8 +207,8 @@ number matches), say so in the summary. The list holds the newest
 > behalf. The approved documents are already uploaded; show a short summary
 > (client, coverages, the uploaded document count, the broker's name and work
 > email, and on a `TRAVERSE_SERVICE` key the `agencyOrgId`) and get an explicit
-> "yes". Traverse adds that broker to the agency as an active user if they
-> aren't one yet, so the address must be right.
+> "yes". Submit doesn't check who the broker is, so the address must be right
+> here.
 
 If the broker asks for a left-out file at this gate, add it as *Adding a left-out
 file later* in `document-upload` describes: upload it, set `approved: true` and
@@ -214,8 +224,10 @@ only, the approved `coverages`, `respondBy` and `targetEffective` when set,
 `"integration_reference_id"` from `integrationReferenceId`. Leave `metadata` out
 when there is neither. `client.amsAccountId` itself is refused with
 `validation_failed`, and the `integrationReferenceId` argument is being retired,
-so don't send it. A retry is safe: calling again for the same agency and insured
-returns the same engagement rather than a duplicate.
+so don't send it. **Call it once per approval and never retry it on your own**;
+branch on `error_code` with the `engagement` skill's Errors table. After a
+`downstream_failure` the request may or may not have been queued: tell the
+broker, and go to Phase 7, which searches for it.
 
 > ⚠️ **The insured needs one identifier — source it, don't invent it.** Pass
 > `insuredWebsite`, OR `businessRegistrationNumber` together with
@@ -250,38 +262,48 @@ Phase 1.
 > own key, and a client name or a policy number gets reused across future
 > engagements, so a search by it would return every one of them.
 
-The response is the engagement itself: `{ id, processing_status, updated_at,
-agency_org, insured_org, coverages, documents, metadata, broker,
-submission_summary }`. **Record its `id` as `engagementId`** in
-`engagement.json` and set `status: "submitted"`. That id is the real engagement
-id, and every read tool takes it.
+The response only predicts the engagement: Traverse creates it asynchronously.
+**Record its `id` as `engagementId`** in `engagement.json` with
+`engagementConfirmed: false`, and set `status: "submitted"`. That id is
+provisional until Phase 7 confirms it.
 
 ## Phase 7 — Confirm
 
-If the `id` was among the engagements listed before the gate, Traverse added
-this submission to the engagement it already had for the insured: say so, and
-that only the documents were added — the coverages, dates and notes it already
-had are unchanged. If you sent `metadata` and the response's `metadata` differs
-from it, that engagement kept the metadata it already had: say the AMS id or
-reference wasn't stored, so a search by it won't find this engagement.
+Run *Confirming a submit* in `engagement-status` §2 on the provisional id (or,
+after a `downstream_failure`, from its search). When a read resolves the
+engagement, overwrite `engagementId` with the `id` it returned and set
+`engagementConfirmed: true`. Take every result from that read, never from the
+submit response:
 
-On a `TRAVERSE_SERVICE` key, verify the engagement was filed under the agency
-before confirming, as `traverse-auth` describes, and name the agency in the
-summary. If it isn't confirmed, say so.
+- If the confirmed `id` was among the engagements listed before the gate,
+  Traverse added this submission to the engagement it already had for the
+  insured: say so, and that the documents were added to it. Otherwise it is a
+  new engagement.
+- If you sent `metadata` and the read's `metadata` differs from it, that
+  engagement kept the metadata it already had: say the AMS id or reference
+  wasn't stored, so a search by it won't find this engagement.
+- If the read's `broker` isn't the person named, say so and offer
+  `assign_broker` (see `engagement-status` §7).
+- On a `TRAVERSE_SERVICE` key, verify the engagement was filed under the agency
+  as `traverse-auth` describes, and name the agency in the summary (from the
+  read, or from its `get_engagements` row when the read's `agency_org` is
+  `null`). If it isn't confirmed, say so.
 
-If `broker.status` is `integration`, no broker is on the engagement and nothing
-goes to a market until one is assigned; offer `assign_broker` (see
-`engagement-status`).
+If no read or search confirms it, say the engagement was submitted but isn't
+confirmed yet, leave `engagementConfirmed: false`, and say
+`/traverse-engagement:status` will check again. Don't present the provisional
+id as the engagement.
 
 Summarize what was submitted (client, coverages, document count, and by name any
 document the broker left out) and note the `engagementId` is stored in
 `engagement.json`. Say that Traverse is now reading the documents and matching
-markets (`processing_status: "in_progress"`), and that the broker's engagement
-plan email follows once it has. Where files were left out, say any of them can
-still be added. If the broker asks, follow *Adding a left-out file later* in
-`document-upload`, resubmitting from `engagement.json`, then set that entry to
-`approved: true` with its `documentId` and append `{ engagementId, documentIds }`
-for the follow-up to `followUps`. Offer the `engagement-status` skill (or
+markets, and that the broker's engagement plan email follows once it has. Where
+files were left out, say any of them can still be added. If the broker asks,
+follow *Adding a left-out file later* in `document-upload`, resubmitting from
+`engagement.json`, then set that entry to `approved: true` with its
+`documentId` and append `{ engagementId, engagementConfirmed: false,
+documentIds }` for the follow-up to `followUps`, updating it once its step 4
+read shows where the file went. Offer the `engagement-status` skill (or
 `/traverse-engagement:status`) to check on it, `finalize_session` to close out,
 or another engagement. The project directory remains the durable record.
 

@@ -59,14 +59,14 @@ command runs the same sequence.
    (pass `{ agencyOrgId }` on a `TRAVERSE_SERVICE` key) and keep every row's
    `id` for step 7. If a row's `insured_org` looks like this insured (its
    `domain_name` is the insured's website domain, or its name or registration
-   number matches), say so in the summary: Traverse keeps one
-   engagement per agency and insured (see below), so submitting may add to that
-   engagement instead of opening a new one. The list holds the newest 200 per
+   number matches), say so in the summary: if that engagement has had activity
+   in the last 30 days, Traverse may add this submission to it instead of
+   opening a new one (see below). The list holds the newest 200 per
    agency, so an older engagement may not be in it. Then present the recommendations and `brokerNotes` and get the
    broker's explicit approval or edits. The summary shows the broker's name and
-   work email (and the `agencyOrgId` on a `TRAVERSE_SERVICE` key): Traverse adds
-   that person to the agency as an active user if they aren't one yet, so the
-   address must be right. **Never submit without sign-off.**
+   work email (and the `agencyOrgId` on a `TRAVERSE_SERVICE` key). The address
+   must be right: the submit doesn't check who the person is, so this gate is
+   the only place a wrong broker is caught. **Never submit without sign-off.**
 5. **Upload.** For each document, invoke the `document-upload` skill
    (`stage_file` → `get_upload_target` → `upload_file` → `upload_complete`;
    single or multipart is chosen automatically by file size). Collect every
@@ -79,46 +79,52 @@ command runs the same sequence.
    `businessRegistrationNumberSource`), and `brokerNotes`. Add `metadata` only
    with what the broker gave: `"ams_account_id"` for the client's AMS account id
    and `"integration_reference_id"` for their own reference (see below). Never
-   send the `integrationReferenceId` argument. A retry is safe: calling again
-   for the same agency and insured returns the same engagement rather than a
-   duplicate.
-7. **Report.** Record the engagement's `id` from the response (see below) and
-   summarize what was submitted. If that `id` was among the ones listed in
-   step 4, Traverse added this submission to the engagement it already had:
-   say so, and that only the new documents were added — the coverages, dates
-   and notes it already had are unchanged. If you sent `metadata` and the
-   response's `metadata` differs from it, the engagement kept the metadata it
-   already had: say the AMS id or reference wasn't stored, so a search by it
-   won't find this engagement. On a `TRAVERSE_SERVICE` key, check
-   that the response's `agency_org.id` is the `agencyOrgId` you sent and report
-   `agency_org.name`. If `broker.status` is `integration`, no broker is on it and
-   nothing goes to a market until one is assigned: offer `assign_broker` (see
-   `engagement-status`). Say that Traverse is now reading the documents and
-   matching markets (`processing_status` is `in_progress`), and offer the
+   send the `integrationReferenceId` argument. **Call it once per approval, and
+   never retry it on your own:** a second call can file a second request. After
+   an error that comes back before anything is queued (see Errors), fix the
+   request and submit again; after a `downstream_failure`, follow its row in
+   Errors.
+7. **Confirm and report.** Run *Confirming a submit* in `engagement-status` §2
+   on the response's `id`: it is provisional until a read returns the
+   engagement, and that read, not the submit response, gives every result. Then
+   summarize what was submitted. From the read, say whether the submission was
+   added to an engagement listed in step 4 or opened a new one; if you sent
+   `metadata` and the read's differs, say the AMS id or reference wasn't
+   stored, so a search by it won't find this engagement; if the read's `broker`
+   isn't the person named, say so and offer `assign_broker`; and on a
+   `TRAVERSE_SERVICE` key, verify the filing and report `agency_org.id` and
+   `agency_org.name` (see `traverse-auth`; when the read's `agency_org` is
+   `null`, take it from the engagement's `get_engagements` row, as
+   `engagement-status` §3 describes). If the engagement
+   isn't confirmed yet, say it was submitted but isn't confirmed, and don't
+   present the provisional id as the engagement. Say that Traverse is now
+   reading the documents and matching markets, and offer the
    `engagement-status` skill to check on it, or `finalize_session` to close out.
 
 ## The engagement `id` is the handle to keep
 
-The response is the engagement itself: `{ id, processing_status, updated_at,
+The response has the engagement's shape, `{ id, processing_status, updated_at,
 agency_org, insured_org, coverages, documents, metadata, broker,
-submission_summary }`.
+submission_summary }`, but it is a **prediction built from the request**, not a
+read: `submit_engagement` queues the request and answers before any engagement
+exists. Traverse creates the engagement asynchronously, in tens of seconds, and
+until then reads return `engagement_not_found` or `engagement_not_ready`.
 
-**Store the `id`.** It is the real engagement id, and every read tool takes it
-as `engagementId`. Engagements submitted with plugin versions before 1.17.0
-were recorded by an `engagementRequestId` instead; the read tools still accept
-it.
+**The `id` is provisional.** It is the id Traverse will give a *new*
+engagement. Record it, then confirm it with a read (*Confirming a submit* in
+`engagement-status` §2), and store the `id` that read returns: that is the real
+engagement id every read tool takes as `engagementId`. Engagements submitted
+with plugin versions before 1.17.0 were recorded by an `engagementRequestId`
+instead; the read tools still accept it.
 
-**Traverse keeps one engagement per agency and insured.** Submitting again for
-an insured that already has an engagement at this agency (the same website, or
-the same registration number) returns that engagement instead of creating
-another, however long ago it was made. New `documentIds` are added to it and it
-is processed again, but its coverages, broker, dates and notes are written only
-where it has none. That is what makes a retry safe and how a file is added later
-(see `document-upload`), and it is why step 4 looks for an existing engagement:
-a renewal or a new placement for that insured lands on the engagement already
-there. The response to a repeat call can come back without `documents` or
-`processing_status`; read the engagement with `get_engagement` for its current
-state.
+**A submission may be added to a recent engagement.** When the insured (the
+same website, or the same registration number) already has an engagement at this
+agency that has had activity in the last 30 days, Traverse adds the request to
+that engagement instead of creating another; otherwise it creates a new one.
+The read then returns that engagement, whose `id` differs from the provisional
+one, and that is why step 4 lists the agency's engagements first: an `id` from
+that list means the submission was added to it. The submit response can't tell
+you which happened, so never report it from the response.
 
 ## Identifying the insured — a website OR a registration number
 
@@ -192,10 +198,11 @@ Send each only when the broker gives it, verbatim, and leave `metadata` out when
 there is neither. `submit_engagement` also has an `integrationReferenceId`
 argument, but Traverse is retiring it in favour of `metadata`: don't send it.
 
-**Metadata is set once.** When a submit lands on an engagement Traverse already
-has for the insured, the new `metadata` is kept only if that engagement has
-none; otherwise it is dropped without an error, and no tool can change it
-later. Step 7 checks for this. To find an engagement by one of these values,
+**Metadata is set once.** When a submit is added to an engagement Traverse
+already has for the insured, the new `metadata` is kept only if that engagement
+has none; otherwise it is dropped without an error, and no tool can change it
+later. Step 7 checks for this by comparing the confirming read's `metadata`
+with what was sent; the submit response only echoes what was sent. To find an engagement by one of these values,
 use the `metadata` filter on `get_engagements` (see `engagement-status`).
 
 > ### Never invent these values
@@ -235,18 +242,17 @@ authentication failures, which used to surface as raw protocol errors. Branch on
 | `error_code` | What to do |
 | --- | --- |
 | `unauthenticated` | Re-run `authenticate`; if it persists, follow `traverse-auth`. |
-| `validation_failed` | The message names the offending field — fix and retry. Covers bad `include` tokens, a `targetEffective` in the past or a `respondBy` after it, a `client.amsAccountId` (send it in `metadata`), non-string `metadata` values, and a `TRAVERSE_SERVICE` key with no `broker.agencyOrgId`. |
-| `insured_unidentified` | `submit_engagement` got no insured identifier — no `insuredWebsite`, and no `businessRegistrationNumber` **with** its `businessRegistrationNumberSource`. The message names what is missing. Supply the missing piece from the documents or by asking the broker; never invent one. |
-| `broker_not_assignable` | The broker named can't act for the agency: a person at another agency, one the agency removed, a service account (such as an API key's own `@keys.traverse.com` identity), or an agency that doesn't allow agency users. Nothing was created or changed. Check the name and email with the broker; if they are right, the agency's Traverse administrator has to restore that person. |
-| `broker_changed` | `assign_broker` with `onlyIfIntegrationOwned` found a person already assigned, and nothing changed. Read the engagement and ask the broker before replacing them. |
-| `engagement_not_found` | The id is wrong, or the engagement was submitted moments ago. Back off and retry a couple of times before reporting a problem. |
-| `engagement_not_ready` | Possible for a few seconds after submit — the engagement has no agency resolved yet, so access cannot be checked. This is about the engagement, *not* your credentials: do not re-authenticate and do not report an auth problem. Back off and retry exactly as for `engagement_not_found`. |
+| `validation_failed` | The message names the offending field — fix and retry. Covers bad `include` tokens, a `targetEffective` in the past or a `respondBy` after it, a `client.amsAccountId` (send it in `metadata`), non-string `metadata` values, a `TRAVERSE_SERVICE` key with no `broker.agencyOrgId` or an unknown one (from Traverse's fix TRA-1184 on; before it, the plugin's own rule in `traverse-auth` is the only guard), and an argument the tool doesn't take ("Unexpected keyword argument"), such as `idempotencyKey` or `options`. From `submit_engagement` it comes back before anything is queued. |
+| `insured_unidentified` | `submit_engagement` got no insured identifier — no `insuredWebsite`, and no `businessRegistrationNumber` **with** its `businessRegistrationNumberSource`. The message names what is missing. Supply the missing piece from the documents or by asking the broker; never invent one. Nothing was queued. |
+| `broker_not_assignable` | Only `assign_broker` returns it: the person named can't act for the agency — a person at another agency, one the agency removed, a service account (such as an API key's own `@keys.traverse.com` identity), or an agency that doesn't allow agency users. Nothing changed. Check the name and email with the broker; if they are right, the agency's Traverse administrator has to restore that person. |
+| `engagement_not_found` | **Expected for a while after submit**, and the id may be the provisional one the submit returned: run *Confirming a submit* in `engagement-status` §2, including its search, before reporting a problem. Otherwise the id is wrong. |
+| `engagement_not_ready` | **Also expected after submit** — the engagement has no agency resolved yet, so access cannot be checked. This is about the engagement, *not* your credentials: do not re-authenticate and do not report an auth problem. Back off and retry exactly as for `engagement_not_found`. |
 | `submission_not_found` | The `submissionId` is wrong. Copy it verbatim from a `get_engagement` submissions list — never build one from an engagement id and a suffix. |
-| `not_authorized` | The engagement belongs to another agency, or the key lacks Traverse's engagements grant (the message then says to ask your Traverse administrator for it — see `traverse-auth`). Do not retry — say so. |
+| `not_authorized` | The engagement belongs to another agency, a submit on an agency key named a different `broker.agencyOrgId`, or the key lacks Traverse's engagements grant (the message then says to ask your Traverse administrator for it — see `traverse-auth`). Do not retry — say so. |
 | `rate_limited` | Back off and retry. |
 | `filter_required` | `get_engagements` with a service-role key and no filter. |
 | `document_not_found`, `document_not_owned`, `document_not_ready`, `size_rejected`, `content_type_rejected`, `upload_target_expired` | Upload path — see `document-upload`. |
-| `downstream_failure` | Transient. Retry once, then report it. |
+| `downstream_failure` | From `submit_engagement` it is **ambiguous** (on a `TRAVERSE_SERVICE` key it can also mean Traverse couldn't confirm the `agencyOrgId`): the request may or may not have been queued. **Don't retry.** Tell the broker so, and run *Confirming a submit* in `engagement-status` §2 from its search (step 4), since there is no id. Submit again only if nothing turns up and the broker says yes. From a read, it is transient: retry once, then report it. From `get_upload_target`, see `document-upload`. |
 
 > **The local tools use a different shape.** `stage_file` and `upload_file` come
 > from the local `traverse-engagement-files` server, which returns
@@ -258,9 +264,10 @@ authentication failures, which used to surface as raw protocol errors. Branch on
 - Authenticate first; if any tool returns an auth error, follow `traverse-auth`.
 - The review gate in step 4 is mandatory — these are financial recommendations.
 - The broker's name and work email are required inputs on every key, and the
-  `agencyOrgId` too on a `TRAVERSE_SERVICE` key. Never submit without them
-  unless the broker has chosen to leave the engagement without a broker (see
+  `agencyOrgId` too on a `TRAVERSE_SERVICE` key. Never submit without them (see
   `traverse-auth`).
+- Submit once per approval and confirm the result with a read. Never report
+  reuse, metadata, the broker or the agency from the submit response.
 - Identifiers the broker owns — the AMS account id, their own reference — go in
   `metadata` verbatim or are left out. Never synthesize one to fill a field.
 - Never print presigned upload URLs or the API token to chat.

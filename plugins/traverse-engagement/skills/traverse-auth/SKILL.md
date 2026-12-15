@@ -92,31 +92,35 @@ An API key's session identity is the key itself — `authenticate` returns its
 label as the name and an address ending `@keys.traverse.com` — not a person. So
 the broker never comes from the session: pass them as `broker: { name, email }`.
 
-- **A real person who can act for the agency.** Traverse finds them at the
-  agency, or **adds them to it as an active user** (no invitation is sent). Use
-  the broker's own work address, exactly right: a mistyped address becomes a
-  user who isn't anyone.
-- **Never the key's identity, a shared mailbox or an automation address.** The
-  key's `@keys.traverse.com` identity, a person at another agency, and one the
-  agency removed are all refused with `broker_not_assignable`, and nothing is
-  created.
+**Every submit names a broker.** `submit_engagement` checks only that the broker
+has a name and an email with an "@" in it. It doesn't refuse a wrong person and
+doesn't look them up at the agency, so these rules are the only guard. Keep them
+strictly:
+
+- **A real person at the agency**, at their own work address, exactly right: a
+  mistyped address names someone who isn't anyone.
+- **Never the key's identity, a shared mailbox or an automation address.** Never
+  the key's `@keys.traverse.com` identity, and never a person at another agency.
+  Submit accepts all of these, so nothing downstream catches them.
 - **Typed by the broker.** Use a name and email the broker has typed or given in
   this session (or an `engagement.json` holds); otherwise ask once: *"Who should
   own this engagement in Traverse — the broker's name and work email?"* Don't
   derive an address from a name or a domain.
 - **Show it at the confirmation gate**, with the client, so a wrong address is
-  caught before it is added to the agency.
+  caught before anything is filed.
 
-On an agency key the broker may be left out, but only when the broker asks for
-it: the key then owns the engagement (`broker.status: integration`), Traverse
-processes it, and nothing goes to a broker or a market until `assign_broker`
-names a person. On a `TRAVERSE_SERVICE` key, always name one.
+If the broker hasn't given one, ask; never submit without a broker. After the
+submit, the confirming read (see `engagement-status` §2) shows who the broker
+is; if it isn't the person named, say so and offer `assign_broker`. Unlike
+submit, `assign_broker` refuses the key's own identity and a person at another
+agency (`broker_not_assignable`), and adds a new person to the agency as an
+active user.
 
 ### Agency key (any `role` other than `TRAVERSE_SERVICE`)
 
 - **Agency:** the organization the key was issued for. Traverse applies it from
-  the session. **Never pass `broker.agencyOrgId`**, because the server refuses
-  any agency on an agency key.
+  the session. **Never pass `broker.agencyOrgId`**: a different agency on an
+  agency key is refused with `not_authorized`.
 - **Broker:** the person named as above.
 
 ### `TRAVERSE_SERVICE` key
@@ -142,23 +146,28 @@ email, and the agency's org id."*
 > Do not pre-fill the broker from the session or the signed-in user, and do not
 > derive `agencyOrgId` from an email domain, an agency name, a document, or a
 > previous engagement. An engagement filed under the wrong agency is visible to
-> that agency's brokers and invisible to the right one, and its broker is added
-> to the wrong agency. A submit with no `agencyOrgId` is refused with
-> `validation_failed`.
+> that agency's brokers and invisible to the right one. A service-key submit
+> must name `agencyOrgId`, and it must be a real agency's id; a missing or
+> unknown one is refused with `validation_failed`.
 >
-> If any of the three is missing, **stop and ask**. Never submit without them.
+> If any of the three is missing, **stop and ask**, before the confirmation
+> gate. Never submit without them.
 
 Then:
 
 1. **Show them at the confirmation gate:** broker name, broker email and
    `agencyOrgId` on the summary, alongside the client.
 2. **Submit** with `broker: { name, email, agencyOrgId }`.
-3. **Verify the filing before reporting success.** The response is the
-   engagement, and its `agency_org` is the agency it was filed under: check that
-   `agency_org.id` is the `agencyOrgId` you sent, and report `agency_org.name`.
-   If the response has no `agency_org`, call `get_engagements { agencyOrgId }`
-   and check that the response's `id` is listed, reporting that row's
-   `agency_org.name`. If neither confirms it, say the engagement was submitted but is **not
+3. **Verify the filing by reading it back before reporting success.** The
+   submit response's `agency_org` only repeats what you sent, so it proves
+   nothing. Resolve the engagement with `get_engagement`, as *Confirming a
+   submit* in `engagement-status` §2 describes (backing off on
+   `engagement_not_found` / `engagement_not_ready`), and use the `id` it
+   returns. Then call `get_engagements { agencyOrgId }` and check that this
+   `id` is listed. Report `agency_org.id` and `agency_org.name` from the
+   `get_engagement` read, or, when it returns `agency_org: null`, from that
+   listed row. A `null` there never means "no agency".
+   If it never appears, say the engagement was submitted but is **not
    confirmed under that agency**, and do not present it as ready.
 
 If the `authenticate` response carries no `role`, ask the user which kind of key

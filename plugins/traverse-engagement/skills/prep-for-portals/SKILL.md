@@ -131,10 +131,10 @@ already submitted. Say so and ask before going on.
 
 Then list the agency's engagements with `get_engagements` (pass
 `{ agencyOrgId }` on a `TRAVERSE_SERVICE` key) and keep every row's `id` for
-Step 7. Traverse keeps one engagement per agency and insured: submitting for an
-insured that already has one at this agency adds the documents to that
-engagement and keeps its coverages, dates and notes — so this email would not
-be stored on it. If a row's `insured_org` looks like this insured (its
+Step 7. When this insured already has an engagement at the agency that has had
+activity in the last 30 days, Traverse may add this submission to it instead of
+opening a new one, and then it isn't confirmed that the portal assistant will
+see this email (Step 7). If a row's `insured_org` looks like this insured (its
 `domain_name` is the insured's website domain, or its name or registration
 number matches), say so in Step 4. The list holds the newest 200 per agency,
 so an older engagement may not be in it.
@@ -145,8 +145,8 @@ so an older engagement may not be in it.
 > into Traverse and creates an engagement on the broker's behalf. Show a short
 > summary and get an explicit "yes":
 >
-> - The broker's name and work email (Traverse adds them to the agency as an
->   active user if they aren't one yet), and on a `TRAVERSE_SERVICE` key the
+> - The broker's name and work email (submit doesn't check who the broker is,
+>   so the address must be right here), and on a `TRAVERSE_SERVICE` key the
 >   `agencyOrgId`.
 > - Any engagement Traverse already has for this insured (Step 3).
 > - Client, and the insured identifier with where it came from.
@@ -184,8 +184,8 @@ nothing else.
 Call `submit_engagement` with:
 
 - `broker` from Step 2: `{ name, email }`, plus `agencyOrgId` on a
-  `TRAVERSE_SERVICE` key only. The server refuses `agencyOrgId` on any other
-  key.
+  `TRAVERSE_SERVICE` key only. On any other key a different agency is refused
+  with `not_authorized`.
 - `client` as `{ name }`, and `coverages`, from Step 2; `targetEffective` and
   `respondBy` when Step 2 has them.
 - `documentIds`: every `document_id` from Step 5.
@@ -201,41 +201,49 @@ Call `submit_engagement` with:
 
 Never invent either value or construct one from the client name, slug, or date,
 and never send the `integrationReferenceId` argument, which Traverse is
-retiring. A retry is safe:
-calling again for the same agency and insured returns the same engagement
-rather than a duplicate. Branch on `error_code` using the table in the
-`engagement` skill.
+retiring. **Call it once per approval and never retry it on your own.** Branch
+on `error_code` using the table in the `engagement` skill; after a
+`downstream_failure` the request may or may not have been queued, so tell the
+broker and go to Step 7, which searches for it.
 
-The response is the engagement itself. Keep its `id`: it is the real engagement
-id, and every read tool takes it. If an `engagement.json` exists in the working
-folder, write it there as `engagementId`.
+The response only predicts the engagement: Traverse creates it asynchronously.
+Keep its `id` as provisional. If an `engagement.json` exists in the working
+folder, write it there as `engagementId` with `engagementConfirmed: false`.
 
-## Step 7 — Report
+## Step 7 — Confirm and report
 
-**On a `TRAVERSE_SERVICE` key, verify the filing first.** Follow the
-verification step in `traverse-auth`: the response's `agency_org` must be the
-agency you named. If it isn't confirmed, do **not** send the message below. Say
-the engagement was submitted but isn't confirmed under that agency, and give
-its `id`.
+**Confirm the engagement with a read first.** Run *Confirming a submit* in
+`engagement-status` §2 on the provisional id (or, after a `downstream_failure`,
+from its search). Tell the broker it is still processing while you wait. When a
+read resolves it, keep the `id` that read returns (and in an `engagement.json`,
+overwrite `engagementId` with it and set `engagementConfirmed: true`). Take
+every result below from that read, never from the submit response. If nothing
+confirms it, do **not** send the message below: say the engagement was
+submitted but isn't confirmed yet, and that `/traverse-engagement:status` will
+check again.
 
-**If the `id` was among the engagements listed in Step 3, or the response's
-`metadata` differs from what you sent**, Traverse added the documents to the
-engagement it already had for this insured, and kept that engagement's
-coverages, dates and notes, so this email is not on it. Do **not** send the
-message below. Say exactly that, give the `id`, and say Traverse has to replace
-the engagement's notes before the portal assistant will see this email. If the
+**On a `TRAVERSE_SERVICE` key, verify the filing too.** Follow the verification
+step in `traverse-auth`: resolve the engagement with `get_engagement`, then
+confirm `get_engagements { agencyOrgId }` lists it. If it never appears, do
+**not** send the message below. Say the engagement was submitted but isn't
+confirmed under that agency, and give the id.
+
+**If the confirmed `id` was among the engagements listed in Step 3**, Traverse
+added this submission to the engagement it already had for this insured. Do
+**not** send the message below. Say the documents were added to existing
+engagement `<id>`, and ask the broker to check that the portal assistant shows
+this email before relying on it. If you sent `metadata` and the read's
 `metadata` differs, say too that the AMS id or reference wasn't stored.
 
-If `broker.status` is `integration`, no broker is on the engagement and nothing
-goes to a market until one is assigned; say so and offer `assign_broker` (see
-`engagement-status`).
+If the read's `broker` isn't the person named in Step 2, say so and offer
+`assign_broker` (see `engagement-status` §7).
 
-Otherwise, once `submit_engagement` succeeds (and, on a service key, the
+Otherwise, once the read confirms a new engagement (and, on a service key, the
 filing is verified), tell the broker, using the client's name:
 
 > **`<Client> engagement created on Traverse. Ready for portal assistant use.`**
 
-Follow it with one short line giving the engagement `id` and the number of
+Follow it with one short line giving the confirmed engagement `id` and the number of
 documents uploaded, naming any the broker left out (as *Approving the upload
 list* in `document-upload` describes), plus the agency name on a service key.
 Where files were left out, add that any of them can still be added. If the broker
